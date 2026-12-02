@@ -26,7 +26,7 @@ from typing import Any
 
 from config import MercadoLivreSettings
 from models import Offer
-from services.base import StoreAdapter
+from services.base import AccessDeniedError, StoreAdapter
 
 log = logging.getLogger(__name__)
 
@@ -174,6 +174,11 @@ class MercadoLivreAdapter(StoreAdapter):
             "Authorization": f"Bearer {token}",
         }
 
+        # 0) Credencial viva? Custa 2 requests e evita varrer o catalogo
+        # inteiro (centenas de requests) para descobrir no fim que o app
+        # perdeu o acesso ao recurso de anuncios.
+        await self._checar_acesso(client, headers)
+
         # 1) Produtos candidatos de cada keyword (paginado).
         candidates = await self._collect_candidates(client, headers)
 
@@ -183,27 +188,69 @@ class MercadoLivreAdapter(StoreAdapter):
         log.info("[Mercado Livre] %d oferta(s) montada(s)", len(offers))
         return offers
 
-    async def ping(self, client: Any) -> str:
-        """Um GET de busca (1 resultado) prova que o token e valido."""
-        token = await self._ensure_token(client)
-        if not token:
-            raise RuntimeError("sem access token (falha ao obter)")
-        response = await client.get(
+    async def _checar_acesso(self, client: Any, headers: dict) -> str:
+        """Confere se o token ainda alcanca o endpoint de anuncios.
+
+        A busca de catalogo (`/products/search`) responde 200 mesmo com o
+        recurso "Itens" reprovado -- foi exatamente assim que o bot passou
+        semanas rodando "verde" sem postar nada. O teste toca o endpoint de
+        anuncios tambem.
+        """
+        response = await self._get_with_retry(
+            client,
             f"{API_BASE}/products/search",
-            params={
+            {
                 "q": self.cfg.keywords[0] if self.cfg.keywords else "fone",
                 "site_id": self.cfg.site_id,
                 "status": "active",
                 "limit": 1,
             },
-            headers={
-                "Accept": "application/json",
-                "Authorization": f"Bearer {token}",
-            },
+            headers,
         )
+        if response is None:
+            raise RuntimeError("sem resposta da busca de catalogo")
         if response.status_code != 200:
             raise RuntimeError(f"HTTP {response.status_code}")
-        return "token valido, busca respondendo"
+        results = response.json().get("results") or []
+        if not results:
+            return "token valido, busca respondendo (sem produtos para testar itens)"
+
+        product = results[0]
+        product_id = product.get("catalog_product_id") or product.get("id")
+        itens = await self._get_with_retry(
+            client,
+            f"{API_BASE}/products/{product_id}/items",
+            {"limit": 1},
+            headers,
+        )
+        if itens is None:
+            raise RuntimeError("sem resposta do endpoint de anuncios")
+        if itens.status_code == 403:
+            raise AccessDeniedError(
+                "token valido, mas o Mercado Livre devolveu 403 "
+                "(PolicyAgent/UNAUTHORIZED) no endpoint de anuncios: o app "
+                "perdeu o acesso ao recurso 'Itens'. Reprove em "
+                "developers.mercadolivre.com.br -> Credenciais."
+            )
+        if itens.status_code not in (200, 404):
+            raise RuntimeError(f"HTTP {itens.status_code} no endpoint de anuncios")
+        return "token valido, busca e anuncios respondendo"
+
+    async def ping(self, client: Any) -> str:
+        """Testa o token E o acesso ao recurso de anuncios.
+
+        O preflight do deploy usa este teste para pegar credencial quebrada
+        *antes* do ciclo completo -- e o proprio ciclo usa a mesma checagem
+        para nao varrer o catalogo a toa quando o app foi reprovado.
+        """
+        token = await self._ensure_token(client)
+        if not token:
+            raise RuntimeError("sem access token (falha ao obter)")
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+        }
+        return await self._checar_acesso(client, headers)
 
     async def _collect_candidates(
         self, client: Any, headers: dict
@@ -276,6 +323,12 @@ class MercadoLivreAdapter(StoreAdapter):
         offers: list[Offer] = []
         seen_items: set[str] = set()
         budget = self.cfg.max_item_probes
+        # Quantos 403 seguidos a API pode dar antes de a gente desistir.
+        # 403 aqui NAO e "produto sem anuncio" (isso e 404): e o PolicyAgent
+        # recusando o token. Insistir gasta o orcamento inteiro em segundos
+        # e termina com zero oferta, sem explicar nada no log.
+        denied = 0
+        max_denied = 3
 
         # A cada ciclo a sondagem comeca em um ponto diferente da lista: o
         # catalogo do ML e o mesmo, mas o orcamento de requests e limitado.
@@ -297,13 +350,29 @@ class MercadoLivreAdapter(StoreAdapter):
                 headers,
             )
             if response is None:
+                await self._sleep_between_requests()
+                continue
+            if response.status_code == 403:
+                denied += 1
+                if denied >= max_denied:
+                    raise AccessDeniedError(
+                        "Mercado Livre devolveu 403 (PolicyAgent/UNAUTHORIZED) no "
+                        "endpoint de anuncios: o app perdeu o acesso ao recurso "
+                        "'Itens'. Renove/reprove os recursos em "
+                        "developers.mercadolivre.com.br -> Credenciais. "
+                        f"({denied} respostas 403 em sequencia)"
+                    )
+                await self._sleep_between_requests()
                 continue
             if response.status_code != 200:
                 # 404 "No winners found": o produto nao expoe anuncios.
+                await self._sleep_between_requests()
                 continue
 
+            denied = 0
             items = response.json().get("results") or []
             if not items:
+                await self._sleep_between_requests()
                 continue
 
             for offer in self._offers_from_items(product, items, keyword):
@@ -312,10 +381,19 @@ class MercadoLivreAdapter(StoreAdapter):
                 seen_items.add(offer.external_id)
                 offers.append(offer)
 
-            if self.cfg.request_delay_seconds:
-                await asyncio.sleep(self.cfg.request_delay_seconds)
+            await self._sleep_between_requests()
 
         return offers
+
+    async def _sleep_between_requests(self) -> None:
+        """Espera entre requests -- inclusive quando a resposta foi erro.
+
+        Antes o `continue` pulava a espera e o bot disparava dezenas de
+        requests por segundo contra a API quando ela comecava a recusar.
+        Isso piora o rate limit e derruba a coleta inteira.
+        """
+        if self.cfg.request_delay_seconds:
+            await asyncio.sleep(self.cfg.request_delay_seconds)
 
     def _offers_from_items(
         self, product: dict, items: list[dict], keyword: str | None = None

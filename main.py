@@ -14,6 +14,7 @@ import logging
 import signal
 import sys
 from dataclasses import replace
+from datetime import date
 from typing import Any
 
 import httpx
@@ -23,6 +24,7 @@ from database import Database
 from models import Offer
 from pipeline import select_offers
 from services import AmazonAdapter, MercadoLivreAdapter, ShopeeAdapter
+from services.base import AccessDeniedError
 from telegram_client import TelegramPublisher
 
 log = logging.getLogger("bot_ofertas")
@@ -92,7 +94,12 @@ def persist_refreshed_secrets(adapters: list[Any], db: Database) -> None:
 
 
 async def fetch_all(adapters: list[Any], cycle: int) -> list[Offer]:
-    """Consulta todas as lojas em paralelo; uma falha nao derruba as demais."""
+    """Consulta todas as lojas em paralelo; uma falha nao derruba as demais.
+
+    A excecao de credencial e o unico caso que sobe: quando o app perde o
+    acesso a API, devolver lista vazia faz o job terminar "verde" sem postar
+    nada. O ciclo precisa falhar alto e avisar o grupo.
+    """
     timeout = httpx.Timeout(20.0, connect=10.0)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
         results = await asyncio.gather(
@@ -101,12 +108,50 @@ async def fetch_all(adapters: list[Any], cycle: int) -> list[Offer]:
         )
 
     offers: list[Offer] = []
+    acesso_negado: AccessDeniedError | None = None
     for adapter, result in zip(adapters, results):
+        if isinstance(result, AccessDeniedError):
+            acesso_negado = result
+            log.error("[%s] %s", adapter.name, result)
+            continue
         if isinstance(result, Exception):
             log.error("[%s] Falha inesperada: %s", adapter.name, result)
             continue
         offers.extend(result)
+    if acesso_negado is not None:
+        raise acesso_negado
     return offers
+
+
+async def avisar_acesso_negado(
+    db: Database,
+    settings: Settings,
+    erro: Exception,
+    publisher: TelegramPublisher | None = None,
+) -> None:
+    """Avisa o grupo que a credencial caiu -- no maximo uma vez por dia.
+
+    Sem esse aviso, o bot fica semanas rodando "verde" no Actions sem postar
+    nada e ninguem percebe. O alerta fica no grupo, onde o dono do bot olha.
+    """
+    hoje = date.today().isoformat()
+    if db.kv_get("alerta_acesso_negado_data") == hoje:
+        log.info("Aviso de credencial ja enviado hoje; nao repito")
+        return
+
+    publisher = publisher or TelegramPublisher(settings)
+    texto = (
+        "⚠️ <b>Bot de ofertas sem acesso a API do Mercado Livre</b>\n\n"
+        "A credencial do app parou de ser aceita no endpoint de anuncios "
+        "(403 do PolicyAgent), entao nenhuma oferta pode ser coletada ate a "
+        "credencial ser renovada.\n\n"
+        "O que fazer: developers.mercadolivre.com.br → Meu app → Credenciais → "
+        "reaprove os recursos <b>Busca</b> e <b>Itens</b>.\n\n"
+        f"Detalhe: {str(erro)[:400]}"
+    )
+    if await publisher.publish_alert(texto):
+        db.kv_set("alerta_acesso_negado_data", hoje)
+        log.info("Aviso de credencial enviado ao grupo")
 
 
 async def run_cycle(
@@ -158,6 +203,11 @@ async def run_cycle(
         status = "erro"
         error = str(exc)
         log.exception("Falha no ciclo %d: %s", cycle, exc)
+        if isinstance(exc, AccessDeniedError):
+            try:
+                await avisar_acesso_negado(db, settings, exc, publisher)
+            except Exception as alerta_exc:  # noqa: BLE001
+                log.error("Falha ao avisar credencial no grupo: %s", alerta_exc)
     finally:
         db.finish_run(run_id, status=status, offers_found=found, offers_sent=sent, error=error)
 

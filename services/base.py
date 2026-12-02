@@ -11,6 +11,17 @@ from models import Offer
 log = logging.getLogger(__name__)
 
 
+class AccessDeniedError(Exception):
+    """A credencial da loja perdeu o acesso a um recurso da API.
+
+    Diferente de uma falha de rede (que se resolve sozinho no proximo
+    ciclo), isso nao se arruma com retentativa: o app foi reprovado, expirou
+    ou teve o recurso revogado no painel do Mercado Livre. O ciclo precisa
+    avisar e falhar alto -- silenciosamente devolvendo zero oferta, o grupo
+    acha que o bot esta funcionando.
+    """
+
+
 class StoreAdapter(ABC):
     name: str = "loja"
     # Chave usada em OFFERS_SOURCES (sem espacos, minuscula).
@@ -71,6 +82,10 @@ class StoreAdapter(ABC):
             offers = await self.fetch(client)
             log.info("[%s] %d oferta(s) obtidas da API", self.name, len(offers))
             return offers
+        except AccessDeniedError:
+            # Credencial sem permissao: nao vira lista vazia. Sobe para o
+            # ciclo, que avisa o grupo e faz o job falhar alto.
+            raise
         except Exception as exc:
             log.error("[%s] Falha na consulta a API: %s", self.name, exc)
             return []

@@ -113,6 +113,12 @@ jobs:
         # 1 request por loja: se a credencial do ML estiver vencida ou o
         # secret estiver errado, o job falha aqui -- em vez de publicar
         # nada e descobrir o problema no grupo.
+        #
+        # `continue-on-error` de proposito: o preflight quebrado nao pode
+        # impedir o ciclo de rodar, porque E o ciclo que manda o aviso de
+        # credencial no grupo. O job continua vermelho pelo codigo de
+        # saida do ciclo (que falha com o mesmo erro de credencial).
+        continue-on-error: true
         run: python scripts/check_sources.py --ping
 
       - name: Publicar ofertas (com retry)

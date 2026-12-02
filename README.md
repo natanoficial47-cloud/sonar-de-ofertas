@@ -8,6 +8,12 @@ valida desconto, evita reenvio e publica no Telegram em ciclo agendado.
 > `services/`), mas o motor foi reescrito para rodar de forma confiável —
 > os problemas do guia original estão listados no final.
 
+> ⚠️ **Pendente agora (01/12/2026):** o app do Mercado Livre perdeu o acesso
+> ao recurso **Itens** e a API responde `403 PA_UNAUTHORIZED_RESULT_FROM_POLICIES`
+> (PolicyAgent). Enquanto a credencial não for renovada, **nenhuma oferta é
+> coletada**. O bot já falha alto (job vermelho no Actions) e avisa o grupo
+> uma vez por dia. Veja "Quando o Mercado Livre revoga o acesso do app".
+
 ## Como funciona
 
 ```
@@ -537,6 +543,7 @@ oferta de demonstração escapa sem você pedir.
 | `bot is not a member of the group` | Bot não foi adicionado como admin |
 | `chat not found` | `TELEGRAM_CHAT_ID` errado (use `getUpdates`) |
 | `403 forbidden` do Mercado Livre | Recurso não aprovado no app (veja a seção do ML) ou token vencido |
+| `403 PA_UNAUTHORIZED_RESULT_FROM_POLICIES` (PolicyAgent) | O app perdeu o acesso ao recurso **Itens** — renovar em `developers.mercadolibre.com.br → Credenciais` |
 | `429` do Mercado Livre | Rate limit — aumente `MERCADOLIVRE_REQUEST_DELAY` / reduza `MERCADOLIVRE_MAX_PROBES` |
 | `RetryAfter` frequente | Grupo com rate limit; aumente `SEND_DELAY_SECONDS` |
 | Nenhuma oferta aprovada | Ajuste `MIN_DISCOUNT_PCT`/`MIN_COMPARISON_PCT`/`MIN_PRICE` ou as keywords |
@@ -544,6 +551,48 @@ oferta de demonstração escapa sem você pedir.
 | Publica sempre a mesma coisa | `DATABASE_URL` está pointing para um banco novo a cada ciclo (o contador de ciclo e a trava de 24h vivem no banco) |
 | A oferta foi sem foto | A imagem do catálogo não baixou — o texto é enviado do mesmo jeito; o aviso fica no log (`Nao consegui enviar a foto`) |
 | **A mesma oferta aparece 2x no grupo** | Causa raiz já corrigida: o `python-telegram-bot` dava **timeout de 5s** ao baixar a foto do CDN e o retry reenviava. Agora os timeouts são longos (leitura 120s) e um timeout vira `DeliveryUncertain` → **não reenvia** e marca a oferta como enviada |
+
+### Quando o Mercado Livre revoga o acesso do app (403 do PolicyAgent)
+
+Foi o que aconteceu em **23/11/2026**: o app deixou de ter permissão no
+recurso **Itens** e a API passou a responder
+
+```json
+{"status": 403, "code": "PA_UNAUTHORIZED_RESULT_FROM_POLICIES",
+ "message": "At least one policy returned UNAUTHORIZED.",
+ "blocked_by": "PolicyAgent"}
+```
+
+O detalhe que engana: **`/products/search` continua respondendo 200**. Só as
+rotas que devolvem anúncio com preço (`/products/{id}/items`,
+`/sites/MLB/search`, `/items/{id}`). Por isso o bot achava que
+estava tudo certo e o job terminava **verde** com zero oferta — o grupo
+simplesmente parava de receber ofertas, sem nenhum aviso.
+
+O que o bot faz agora:
+
+| Camada | Comportamento novo |
+| --- | --- |
+| **Preflight do CI** | `check_sources.py --ping` agora toca o endpoint de anúncios: 403 → o job mostra o erro de credencial |
+| **Início do ciclo** | 2 requests checam o acesso antes de varrer o catálogo (evita centenas de requests inúteis) |
+| **Sondagem** | 3 respostas 403 seguidas abortam a coleta com `AccessDeniedError` — o `continue` antigo pulava a espera e queimava as 1.000 sondas em 15 segundos |
+| **Rate limit** | A espera entre requests passou a valer **também nos erros** (antes o `continue` pulava o `sleep` e o bot disparava dezenas de requests por segundo) |
+| **Ciclo** | `AccessDeniedError` não vira lista vazia: o job sai com código 1 (vermelho no Actions) |
+| **Grupo** | Um aviso no Telegram, **no máximo uma vez por dia**, dizendo o que fazer |
+
+**O que você precisa fazer** (ninguém consegue fazer por API):
+
+1. `developers.mercadolivre.com.br` → **Meus aplicativos** → o app
+   (`client_id 4569931808321383`).
+2. Aba **Credenciais**: veja o status dos recursos **Busca** e **Itens**.
+3. Se **Itens** estiver reprovado/expirado, clique em **solicitar aprovação**
+   de novo e descreva o uso (bot de ofertas com link de afiliado).
+4. Se a reprovação for definitiva, crie um app novo e troque
+   `ML_CLIENT_ID` / `ML_CLIENT_SECRET` nos secrets do repositório.
+
+Enquanto isso o bot continua rodando: ele tenta de novo em cada ciclo, avisa
+o grupo uma vez por dia e volta a postar sozinho assim que a credencial for
+renovada.
 
 ### Duplicata no grupo: o que foi corrigido
 

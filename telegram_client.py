@@ -267,6 +267,23 @@ class TelegramPublisher:
         log.info("Oferta publicada: %s (%s)", offer.title, offer.store)
         return True
 
+    async def publish_alert(self, text: str) -> bool:
+        """Envia um aviso operacional (sem foto, sem selar de oferta).
+
+        Usado quando a credencial da loja para de funcionar: o grupo precisa
+        saber que o bot esta vivo, mas sem conseguir coletar nada.
+        """
+        if not self.settings.telegram_enabled:
+            log.info("[dry-run] Alerta nao enviado: %s", text)
+            return False
+        try:
+            await self._send_text(text)
+        except Exception as exc:  # noqa: BLE001
+            log.error("Falha ao enviar aviso ao Telegram: %s", exc)
+            return False
+        log.info("Aviso enviado ao Telegram")
+        return True
+
     async def publish(self, offers: list[Offer]) -> list[Offer]:
         """Publica uma lista de ofertas e devolve as que foram realmente enviadas.
 
